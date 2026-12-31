@@ -1,0 +1,28 @@
+<style>
+  body { height: 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.2vw; padding: 0; }
+  html { height: 100%; }
+  button { font-size: min(36vh, 2.6vw); height: 100%; }
+  button b { font-size: 1.3em; font-weight: 400; }
+</style>
+<button class="red" id="mic"><b>🎙️</b><span>Microfone</span></button>
+<button class="red" data-t="privacy"><b>🙈</b><span>Privacidade</span></button>
+<button data-t="tracking"><b>🎯</b><span>Tracking</span></button>
+<button data-t="blur"><b>🌫️</b><span>Desfoque</span></button>
+<script>
+  // microfone: atalho mic-toggle (toggle-mic-all); funciona com o PIXY Control fechado
+  const mic = document.getElementById('mic');
+  mic.onclick = () => phonebox.run('mic-toggle');
+  document.querySelectorAll('[data-t]').forEach((b) => b.onclick = () => phonebox.run('pixy-' + b.dataset.t));
+  onPush(() => {
+    const muted = pb.v('mic-muted') === true;
+    mic.classList.toggle('on', muted);
+    mic.firstChild.textContent = muted ? '🔇' : '🎙️';
+    mic.lastChild.textContent = muted ? 'Mic mudo' : 'Microfone';
+    const on = pb.online();
+    for (const t of ['privacy', 'tracking', 'blur']) {
+      const b = document.querySelector('[data-t="' + t + '"]');
+      b.classList.toggle('on', on && pb.v('pixy-' + t) === true);
+      b.classList.toggle('off', !on);
+    }
+  });
+</script>

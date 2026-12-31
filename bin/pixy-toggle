@@ -1,21 +1,37 @@
 #!/usr/bin/env python3
-"""Alterna privacidade, tracking ou o blur no PIXY Control: `pixy-toggle privacy|tracking|blur`.
+"""Comandos para o PIXY Control pelo socket: `pixy-toggle <comando> [número]`.
 
-Feito para atalhos do GNOME: o atalho global do Electron no X11 não dispara quando o
-layout de teclado ativo não é o primeiro da lista. Fala com o app pelo socket Unix;
-se o app não estiver aberto, abre no tray já com o pedido, usando o comando que o app
-deixou em ~/.config/pixy-control/launcher.json (AppImage, .deb ou código-fonte).
+  privacy | tracking | blur   alterna (atalhos do GNOME, botões do PhoneBox)
+  jog <0-440>                 joystick num número só (ver src/remote.js; 220 = parar)
+  stop | center               para o motor / volta ao centro
+  preset <1-4>                aplica o preset salvo
+  zoom <100-300>              zoom total em % (acima do máximo da câmera, digital)
+
+Feito para atalhos do GNOME e do PhoneBox: o atalho global do Electron no X11 não dispara
+quando o layout de teclado ativo não é o primeiro da lista. Fala com o app pelo socket
+Unix; se o app não estiver aberto, abre no tray (com o pedido, quando é um toggle) usando o
+comando que o app deixou em ~/.config/pixy-control/launcher.json (AppImage, .deb ou
+código-fonte). Movimento e zoom não esperam o app abrir: chegariam atrasados.
 """
-import json, os, socket, subprocess, sys
-what = sys.argv[1] if len(sys.argv) > 1 else ""
-if what not in ("privacy", "tracking", "blur"):
-    sys.exit("uso: pixy-toggle privacy|tracking|blur")
+import json, os, re, socket, subprocess, sys
+
+TOGGLES = ("privacy", "tracking", "blur")
+NO_ARG = TOGGLES + ("stop", "center")
+WITH_ARG = ("jog", "preset", "zoom")
+args = sys.argv[1:]
+what = args[0] if args else ""
+ok = (what in NO_ARG and len(args) == 1) or (
+    what in WITH_ARG and len(args) == 2 and re.fullmatch(r"-?\d+(\.\d+)?", args[1])
+) or (what == "jog" and len(args) == 1)  # jog tocado como botão, sem número = parar
+if not ok:
+    sys.exit("uso: pixy-toggle privacy|tracking|blur|stop|center | jog <0-440> | preset <1-4> | zoom <100-300>")
+line = " ".join(args)
 sock = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "pixy-control.sock")
 try:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(1)
         s.connect(sock)
-        s.sendall(what.encode() + b"\n")
+        s.sendall(line.encode() + b"\n")
 except OSError:
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     try:
@@ -23,5 +39,8 @@ except OSError:
             launch = json.load(f)["exec"]
     except (OSError, ValueError, KeyError):
         sys.exit("pixy-toggle: o PIXY Control não está aberto e nunca foi aberto nesta conta")
-    subprocess.Popen([*launch, "--hidden", f"--toggle={what}"], start_new_session=True,
+    extra = [f"--toggle={what}"] if what in TOGGLES else []
+    subprocess.Popen([*launch, "--hidden", *extra], start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if what not in TOGGLES:
+        sys.exit("pixy-toggle: o PIXY Control estava fechado; abrindo, tente de novo em alguns segundos")

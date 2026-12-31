@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("pixy", {
   setBlur: (on) => ipcRenderer.invoke("app:blur", on),
   setBlurConfig: (patch) => ipcRenderer.invoke("app:blur-config", patch),
   setBlurPreview: (on) => ipcRenderer.invoke("app:blur-preview", on),
+  setDigitalZoom: (factor) => ipcRenderer.invoke("app:digital-zoom", factor),
   onBlurPreview: (cb) => ipcRenderer.on("blur:preview", (_e, buffer) => cb(buffer)),
   setMode: (mode) => ipcRenderer.invoke("app:mode", mode),
   toggle: (what) => ipcRenderer.invoke("app:toggle", what),
@@ -29,4 +30,7 @@ contextBridge.exposeInMainWorld("pixy", {
   getShortcuts: () => ipcRenderer.invoke("shortcuts:get"),
   setShortcut: (action, accel, force = false) => ipcRenderer.invoke("shortcuts:set", { action, accel, force }),
   onAppState: (cb) => ipcRenderer.on("app:state", (_e, s) => cb(s)),
+  onRemote: (cb) => ipcRenderer.on("app:remote", (_e, c) => cb(c)),
+  reportZoom: (v) => ipcRenderer.send("app:zoom", v),
+  reportPreset: (n) => ipcRenderer.send("app:preset", n),
 });

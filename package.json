@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "lint": "eslint .",
+    "phonebox:page": "node build/phonebox-page.js",
     "test": "node --test tests/*.test.js && python3 -m unittest discover -s tests -p 'test_*.py'",
     "dist": "electron-builder --linux AppImage deb --publish never",
     "release": "electron-builder --linux AppImage deb --publish always"

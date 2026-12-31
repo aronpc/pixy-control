@@ -62,11 +62,11 @@ Dependencies: `python3`, `ffmpeg`, `pipewire-bin` (`pw-dump`, `pw-cli`), `gstrea
 ## Features
 
 - **Camera mode**: Standard, Tracking and Privacy, from the buttons, the tray or a global shortcut. Privacy toggles: turning it off goes back to the previous mode.
-- **PTZ**: joystick with proportional speed, keyboard, clickable position map and 4 presets.
+- **PTZ**: joystick with proportional speed, keyboard, clickable position map and 4 presets. Zoom up to 3×: up to the camera's limit (PIXY: 1.5×) it is the camera's own zoom; beyond that the virtual camera crops the center of the frame (digital zoom, only on "EMEET PIXY (virtual)"; capturing in 4K, a 2× crop still comes out at native 1080p). A preset saves everything that is configured: position and zoom, mode (standard/tracking), background blur (on/off, amount, edge), image controls and the camera's own settings (target, gestures, mirroring, auto-rotation, audio, privacy delay). Resolution/FPS are left out because changing them reopens the virtual camera.
 - **180° image rotation** (camera mounted upside down), mirroring and automatic correction from the camera's sensor.
 - **Multiple cameras**: choose which one to use; unsupported ones run in basic mode with unavailable controls disabled.
-- **Virtual camera** "EMEET PIXY (virtual)": always on while the app runs (tray included). "Fundo desfocado" (background blur) toggles the effect live, so apps using the virtual camera never lose it.
-- **Image in privacy mode**: with the camera in privacy mode, the virtual camera shows your own image (or a "Câmera em pausa" card) instead of the black frame from the retracted lens. When leaving privacy, the image can stay a few more seconds (2 s by default, configurable) while the lens rises and exposure settles. Only for the virtual camera; apps using the camera directly still get black.
+- **Virtual camera** "EMEET PIXY (virtual)": always on while the app runs (tray included). "Fundo desfocado" (background blur) toggles the effect live, so apps using the virtual camera never lose it. With no app reading it for 15 s it goes on standby: the PIXY is released and a black frame per second keeps the device listed; when an app opens it, the image comes back in about 3 s.
+- **Image in privacy mode**: with the camera in privacy mode, the virtual camera shows your own image (or a "Câmera em pausa" card) instead of the black frame from the retracted lens. When leaving privacy, the image can stay a few more seconds (2 s by default, configurable) while the lens rises and exposure settles. Only for the virtual camera; apps using the camera directly still get black. While privacy is on, opening the virtual camera or the PhoneBox preview does not open the PIXY (opening the video would take it out of privacy): the app generates the image itself, and the camera only opens once privacy is turned off.
 - **Video**: resolution and FPS among the modes the camera offers (up to 4K30 and 1080p60). With blur, the output is capped at 1920×1080.
 - **Preview** of the camera or the virtual camera, without locking the camera for other apps (via PipeWire).
 - **Image**: brightness, contrast, focus, exposure, white balance, anti-flicker and every other control the camera exposes.
@@ -86,7 +86,7 @@ Settings are organized in tabs: **Câmera** (connected cameras and vendor contro
 | Zoom | mouse wheel over the joystick, slider | `Q`/`E` or `-`/`+` |
 | Point directly | click the map | — |
 | Center | button | `C` or `Home` |
-| Presets 1–4 | click = go, right click = save | `1`–`4` go, `Shift`+`1`–`4` save |
+| Presets 1–4 | click = apply, right click = save | `1`–`4` go, `Shift`+`1`–`4` save |
 | Tracking / Privacy | top buttons | `T` / `P` |
 | Stop moving | — | `Space` |
 | From anywhere | tray menu | global shortcuts (default `Ctrl+Alt+Shift+P` / `T`) |
@@ -115,6 +115,16 @@ App errors are logged to `~/.config/pixy-control/pixy-control.log`.
 - **Virtual camera**: a hidden window reads frames with `MediaStreamTrackProcessor`, segments the person with MediaPipe's selfie segmenter (every other frame) and blurs the background; the frame is converted to I420 in a WebGL shader, read back asynchronously and sent to an `ffmpeg` that writes to the v4l2loopback. While writing, the app keeps `$XDG_RUNTIME_DIR/pixy-control-virtual.json` (device and PID) so other programs know there is an image.
 - **Global shortcuts** are GNOME custom shortcuts that run `pixy-toggle`, which talks to the app over `$XDG_RUNTIME_DIR/pixy-control.sock`. Electron's `globalShortcut` does not work on X11 when the active keyboard layout is not the first in the list.
 - **Security**: `contextIsolation`, `sandbox`, CSP, IPC accepted only from the app's own pages, navigation and new windows blocked, camera permission only for the app's pages, fuses (`RunAsNode` and friends off, app loaded only from the asar).
+
+## Remote control (socket and PhoneBox)
+
+`pixy-toggle` also drives the camera: `privacy`, `tracking`, `blur`, `stop`, `center`, `jog <0-440>`, `preset <1-4>` and `zoom <100-300>`. The jog fits in one number: `(pan + 10) × 21 + (tilt + 10)`, with pan and tilt from -10 to 10, and 220 means stop (see `src/remote.js`). While jog commands keep arriving, the app repeats the movement; when they stop for 0.9 s, the app stops the camera itself. So a phone that drops off the network mid-gesture never leaves the camera moving.
+
+With `"phonebox": { "url": "http://127.0.0.1:8775" }` in `settings.json`, the app sends its state to [PhoneBox](https://github.com/ersinkoc/phonebox) on every change (`POST /api/push/pixy-*`: online, mode, privacy, tracking, blur, zoom). If the agent asks for a token, use `"token"`. The page lives in `docs/phonebox/`, one HTML file per widget (joystick, "on air" banner, toggles, presets and zoom, plus the shared `_base.html`). `npm run phonebox:page` builds the importable JSON from them. It uses PhoneBox shortcuts with the IDs `pixy-privacy`, `pixy-tracking`, `pixy-blur`, `pixy-center` and, with a value range, `pixy-jog` (0–440), `pixy-preset` (1–4) and `pixy-zoom` (100–300). All of them run `~/.config/pixy-control/bin/pixy-toggle` with the command as its argument.
+
+To set it all up on a PhoneBox: `setup/phonebox-atalhos [agent url]` creates the shortcuts; then, in Settings › Pages › Import, pick `docs/phonebox-page-pixy-control.json` (the "PIXY Control" page). On import, PhoneBox asks whether to keep the HTML: answer OK. The widget's microphone button runs the `mic-toggle` shortcut, which the script creates only if it finds a command that toggles the mute (`PIXY_MIC_TOGGLE` or `toggle-mic-all` on the PATH). For the button to light up, something has to send the state to `POST /api/push/mic-muted` (true/false).
+
+The preview (`docs/phonebox/preview.html`) is WebRTC video: the phone pulls it straight from a WHEP server on the PC (mediamtx, for example). PhoneBox's native Camera widget stays around 5 frames/s, because it asks for one picture at a time. The player only connects while it is visible on screen, and a tap turns it on and off. When installing, replace `__PIXY_WHEP_URL__` with the WHEP URL and `__PIXY_WHEP_AUTH__` with `base64(user:password)`; the password never goes into the repo. To get the same picture as the call (blur, digital zoom, privacy screen), the server asks the app for frames: a connection to `pixy-control.sock` that sends `preview` gets one JSON line `{width, height}` and then the virtual camera's I420 frames, and the virtual camera stays awake while it is open. Never read `/dev/video11`: v4l2loopback takes one reader at a time, so the preview would take the virtual camera away from Meet or Teams during a call.
 
 ## Development
 

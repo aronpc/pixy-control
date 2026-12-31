@@ -1,0 +1,17 @@
+<style>
+  :root { --a: #2dd4bf; --bg: rgba(255,255,255,.06); --bd: rgba(255,255,255,.12); --mut: #8a94a3; --red: #ef4444; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--bd); border-radius: 12px;
+    display: flex; align-items: center; justify-content: center; gap: .45em; min-width: 0; padding: 0 .4em; white-space: nowrap; }
+  button:active { transform: scale(.96); }
+  button.on { background: rgba(45,212,191,.22); border-color: var(--a); }
+  button.red.on { background: rgba(239,68,68,.28); border-color: var(--red); }
+  .off { opacity: .4; pointer-events: none; }
+</style>
+<script>
+  // Estado que o PC manda ao PhoneBox (POST /api/push/<chave>): pixy-* (pixy-control),
+  // mic-muted (phonebox-mic-push), call-* (call-status).
+  const pb = { items: {}, v(k) { const it = this.items[k]; return it && it.data ? it.data.value : undefined; },
+    online() { return this.v('pixy-online') === true; } };
+  const onPush = (f) => phonebox.on('push', (items) => { pb.items = items || {}; f(); });
+</script>

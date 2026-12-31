@@ -1,0 +1,53 @@
+<style>
+  body { display: grid; place-items: center; height: 100%; }
+  .pad { position: relative; width: min(92vh, 92vw); aspect-ratio: 1; border-radius: 50%; touch-action: none;
+    background: radial-gradient(circle, rgba(45,212,191,.10), rgba(255,255,255,.03) 70%); border: 1px solid var(--bd); }
+  .pad::before, .pad::after { content: ""; position: absolute; background: var(--bd); }
+  .pad::before { left: 50%; top: 8%; bottom: 8%; width: 1px; }
+  .pad::after { top: 50%; left: 8%; right: 8%; height: 1px; }
+  .knob { position: absolute; left: 50%; top: 50%; width: 28%; height: 28%; margin: -14% 0 0 -14%; border-radius: 50%;
+    background: var(--a); box-shadow: 0 0 4vmin rgba(45,212,191,.5); z-index: 1; transition: transform .12s; }
+  .pad.on .knob { transition: none; }
+  .mode { position: fixed; left: 2.5vmin; top: 2vmin; font-size: max(11px, 6vh); color: var(--mut); line-height: 1.3; }
+  .mode b { display: block; color: #eef2f6; font-weight: 600; }
+</style>
+<div class="mode"><b id="mode">PIXY</b><span id="preset"></span></div>
+<div class="pad" id="pad"><div class="knob" id="knob"></div></div>
+<script>
+  // Joystick num número só: pan e tilt de -10 a 10, (pan+10)*21 + (tilt+10); 220 = parar (src/remote.js).
+  const enc = (x, y) => { const s = (v) => Math.max(-10, Math.min(10, Math.round(v * 10))); return (s(x) + 10) * 21 + (s(y) + 10); };
+  const pad = document.getElementById('pad'), knob = document.getElementById('knob');
+  let jog = null, timer = 0;
+  const send = () => { if (jog) phonebox.run('pixy-jog', enc(jog.x, -jog.y)); }; // tela: y para baixo; tilt +: cima
+  function move(e) {
+    const r = pad.getBoundingClientRect(), R = r.width / 2;
+    let x = (e.clientX - r.left - R) / R, y = (e.clientY - r.top - R) / R;
+    const d = Math.hypot(x, y); if (d > 1) { x /= d; y /= d; }
+    // zona morta no meio e curva quadrática: o começo do gesto é fino
+    const k = d < 0.12 ? 0 : Math.min(1, (Math.min(d, 1) - 0.12) / 0.88) ** 2 / (Math.min(d, 1) || 1);
+    jog = { x: x * k, y: y * k };
+    knob.style.transform = 'translate(' + x * R * 0.72 + 'px,' + y * R * 0.72 + 'px)';
+  }
+  function end() {
+    if (!jog) return;
+    jog = null; clearInterval(timer); timer = 0;
+    pad.classList.remove('on'); knob.style.transform = '';
+    phonebox.run('pixy-jog', 220); // mesma fila dos movimentos: chega por último
+  }
+  pad.addEventListener('pointerdown', (e) => {
+    pad.setPointerCapture(e.pointerId); pad.classList.add('on'); move(e); send();
+    timer = setInterval(send, 250); // o PC para sozinho se isto parar de chegar
+  });
+  pad.addEventListener('pointermove', (e) => { if (jog) move(e); });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((t) => pad.addEventListener(t, end));
+  addEventListener('blur', end); addEventListener('pagehide', end);
+
+  const MODES = { privacy: 'Privacidade', standard: 'Normal', tracking: 'Tracking' };
+  onPush(() => {
+    const on = pb.online();
+    pad.classList.toggle('off', !on);
+    document.getElementById('mode').textContent = on ? 'PIXY · ' + (MODES[pb.v('pixy-mode')] || '–') : 'PIXY Control fechado';
+    const p = pb.v('pixy-preset');
+    document.getElementById('preset').textContent = on && p >= 1 ? 'preset ' + p : '';
+  });
+</script>

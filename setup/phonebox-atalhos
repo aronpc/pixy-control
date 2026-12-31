@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Cria (ou atualiza) no PhoneBox os atalhos pixy-* que o widget do PIXY Control chama.
+
+  phonebox-atalhos [http://127.0.0.1:8765]
+
+A página em docs/phonebox-page-pixy-control.json (Configurações › Páginas › Importar) não
+leva atalhos: sem eles o widget aparece, mas os botões não fazem nada. Grava pela API do
+agente (PUT /api/settings com X-Config-Version), com ele rodando.
+"""
+import json, os, shutil, sys, urllib.request
+
+base = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765").rstrip("/")
+cmd = os.path.expanduser("~/.config/pixy-control/bin/pixy-toggle")
+ATALHOS = [
+    dict(id="pixy-privacy", label="Privacidade", icon="🙈", color="#ef4444", args="privacy", toggle=True, stateKey="pixy-privacy"),
+    dict(id="pixy-tracking", label="Tracking", icon="🎯", color="#2dd4bf", args="tracking", toggle=True, stateKey="pixy-tracking"),
+    dict(id="pixy-blur", label="Desfoque", icon="🌫️", color="#6366f1", args="blur", toggle=True, stateKey="pixy-blur"),
+    dict(id="pixy-center", label="Centralizar câmera", icon="⊙", color="#64748b", args="center", toggle=False),
+    dict(id="pixy-jog", label="Joystick da câmera", icon="🕹️", color="#64748b", args="jog", toggle=False, value=dict(min=0, max=440, step=1)),
+    dict(id="pixy-preset", label="Preset da câmera", icon="📍", color="#64748b", args="preset", toggle=False, value=dict(min=1, max=4, step=1)),
+    dict(id="pixy-zoom", label="Zoom da câmera", icon="🔍", color="#64748b", args="zoom", toggle=False, value=dict(min=100, max=300, step=1)),
+]
+
+with urllib.request.urlopen(base + "/api/settings", timeout=5) as r:
+    version = r.headers.get("X-Config-Version")
+    cfg = json.load(r)
+cfg["shortcuts"] = [s for s in cfg.get("shortcuts", []) if not str(s.get("id", "")).startswith("pixy-")]
+cfg["shortcuts"] += [{**a, "cmd": cmd} for a in ATALHOS]
+# Botão de microfone do widget: opcional, só onde existe um comando que alterna o mute
+# (PIXY_MIC_TOGGLE, ou toggle-mic-all no PATH). O estado vem de POST /api/push/mic-muted.
+mic = os.environ.get("PIXY_MIC_TOGGLE") or shutil.which("toggle-mic-all")
+cfg["shortcuts"] = [s for s in cfg["shortcuts"] if s.get("id") != "mic-toggle"]
+if mic:
+    cfg["shortcuts"].append(dict(id="mic-toggle", label="Microfone", icon="🎙️", color="#ef4444", cmd=mic, toggle=True, stateKey="mic-muted"))
+req = urllib.request.Request(base + "/api/settings", data=json.dumps(cfg).encode(), method="PUT",
+                             headers={"Content-Type": "application/json", **({"X-Config-Version": version} if version else {})})
+with urllib.request.urlopen(req, timeout=10) as r:
+    print("atalhos pixy-* gravados no PhoneBox:", json.load(r))
+if not os.path.exists(cmd):
+    print(f"aviso: {cmd} ainda não existe; abra o PIXY Control uma vez para ele instalar", file=sys.stderr)

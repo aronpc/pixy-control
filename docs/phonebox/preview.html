@@ -1,0 +1,107 @@
+<style>
+  html, body { height: 100%; }
+  body { position: relative; overflow: hidden; border-radius: 14px; background: #05070a; cursor: pointer; }
+  /* sem o play cinza do Android: o vídeo só aparece quando o primeiro quadro chega */
+  video { width: 100%; height: 100%; object-fit: contain; display: block; opacity: 0; transition: opacity .25s; }
+  video.on { opacity: 1; }
+  video::-webkit-media-controls, video::-webkit-media-controls-start-playback-button,
+  video::-webkit-media-controls-overlay-play-button { display: none !important; -webkit-appearance: none; }
+  .state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 1.6vh; color: var(--mut); font-size: min(6vh, 3vw); pointer-events: none; transition: opacity .2s; }
+  .state[hidden] { display: flex; opacity: 0; }
+  .state svg { width: min(22vh, 11vw); height: auto; stroke: currentColor; fill: none; stroke-width: 1.4;
+    stroke-linecap: round; stroke-linejoin: round; opacity: .8; }
+  .spin { width: min(10vh, 5vw); aspect-ratio: 1; border-radius: 50%; border: 2px solid rgba(255,255,255,.12);
+    border-top-color: var(--a); animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  .badge { position: absolute; left: 1.6vmin; top: 1.6vmin; display: flex; align-items: center; gap: .45em; padding: .2em .65em;
+    border-radius: 99px; background: rgba(0,0,0,.5); color: #fff; font-size: min(4.6vh, 2.3vw); pointer-events: none;
+    backdrop-filter: blur(4px); transition: opacity .2s; }
+  .badge i { width: .5em; height: .5em; border-radius: 50%; background: #22c55e; }
+  .badge[hidden] { display: flex; opacity: 0; }
+</style>
+<video id="v" muted playsinline autoplay disablepictureinpicture
+  poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></video>
+<div class="state" id="off" hidden>
+  <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="28" height="22" rx="4"/><path d="M33 21l10-6v18l-10-6"/></svg>
+  <span>Toque para ver a câmera</span>
+</div>
+<div class="state" id="wait"><div class="spin"></div></div>
+<div class="state" id="err" hidden>
+  <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="28" height="22" rx="4"/><path d="M33 21l10-6v18l-10-6M8 10l30 30"/></svg>
+  <span id="errText">Sem vídeo · tentando de novo</span>
+</div>
+<div class="badge" id="live" hidden><i></i><span id="stats">ao vivo</span></div>
+<script>
+  // Vídeo da PIXY por WebRTC (WHEP do mediamtx no PC). Só conecta enquanto o widget está
+  // visível na tela (página aberta, tela acesa) e o preview está ligado; tocar liga/desliga.
+  // WHEP_URL e WHEP_AUTH são preenchidos na instalação (a senha não fica no repo).
+  const WHEP_URL = '__PIXY_WHEP_URL__', WHEP_AUTH = '__PIXY_WHEP_AUTH__';
+  const $ = (id) => document.getElementById(id);
+  const v = $('v');
+  let pc = null, wanted = true, inView = false, retry = 0, playing = false;
+  const visible = () => inView && !document.hidden;
+
+  // um estado por vez: off (desligado), wait (conectando), err, live (vídeo na tela)
+  function show(s, text) {
+    $('off').hidden = s !== 'off'; $('wait').hidden = s !== 'wait'; $('err').hidden = s !== 'err';
+    $('live').hidden = s !== 'live'; v.classList.toggle('on', s === 'live');
+    if (text) $('errText').textContent = text;
+  }
+  v.addEventListener('playing', () => { playing = true; if (pc) show('live'); });
+
+  // fps e perda medidos aqui (getStats do WebRTC), no selo: diagnóstico do Wi-Fi/celular
+  let last = null;
+  setInterval(async () => {
+    if (!pc || !playing) { last = null; return; }
+    let s = null;
+    (await pc.getStats()).forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'video') s = r; });
+    if (!s) return;
+    if (last) {
+      const dt = (s.timestamp - last.timestamp) / 1000;
+      const fps = (s.framesDecoded - last.framesDecoded) / dt;
+      const got = s.packetsReceived - last.packetsReceived, lost = Math.max(0, s.packetsLost - last.packetsLost);
+      const loss = got + lost ? (100 * lost) / (got + lost) : 0;
+      $('stats').textContent = 'ao vivo · ' + Math.round(fps) + ' fps' + (loss >= 0.5 ? ' · ' + loss.toFixed(0) + '% perda' : '')
+        + (s.freezeCount > (last.freezeCount || 0) ? ' · travou' : '');
+    }
+    last = s;
+  }, 2000);
+
+  function stop() {
+    clearTimeout(retry);
+    if (pc) { pc.ontrack = pc.onconnectionstatechange = null; pc.close(); pc = null; }
+    v.srcObject = null; playing = false;
+  }
+  async function start() {
+    if (pc) return;
+    const conn = pc = new RTCPeerConnection();
+    conn.addTransceiver('video', { direction: 'recvonly' });
+    conn.ontrack = (e) => { v.srcObject = e.streams[0] || new MediaStream([e.track]); v.play().catch(() => {}); };
+    conn.onconnectionstatechange = () => { if (['failed', 'disconnected', 'closed'].includes(conn.connectionState) && pc === conn) fail(); };
+    await conn.setLocalDescription(await conn.createOffer());
+    // sem trickle: espera juntar os candidatos e manda a oferta completa
+    await new Promise((ok) => { if (conn.iceGatheringState === 'complete') return ok();
+      conn.onicegatheringstatechange = () => conn.iceGatheringState === 'complete' && ok(); setTimeout(ok, 1500); });
+    const r = await fetch(WHEP_URL, { method: 'POST', body: conn.localDescription.sdp,
+      headers: { 'Content-Type': 'application/sdp', Authorization: 'Basic ' + WHEP_AUTH } });
+    if (!r.ok) throw new Error(r.status === 401 ? 'senha recusada' : 'HTTP ' + r.status);
+    if (pc !== conn) return;
+    await conn.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+  }
+  function fail(e) {
+    stop();
+    if (!(wanted && visible())) return sync();
+    show('err', 'Sem vídeo' + (e && e.message ? ' (' + e.message + ')' : '') + ' · tentando de novo');
+    retry = setTimeout(sync, 3000);
+  }
+  function sync() {
+    if (!wanted) { stop(); return show('off'); }
+    if (!visible()) { stop(); return show('wait'); }
+    if (!pc) { show('wait'); start().catch(fail); }
+  }
+  new IntersectionObserver((es) => { inView = es[0].isIntersecting; sync(); }, { threshold: 0.3 }).observe(document.body);
+  document.addEventListener('visibilitychange', sync);
+  document.body.addEventListener('click', () => { wanted = !wanted; sync(); });
+  sync(); // primeiro desenho já, sem esperar o observador
+</script>

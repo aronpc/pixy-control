@@ -1,12 +1,14 @@
 const {
   app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, protocol, session, shell, Tray,
 } = require("electron");
-const { spawn } = require("node:child_process");
+const { spawn, execFile } = require("node:child_process");
 const net = require("node:net");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
 const shortcuts = require("./shortcuts");
+const virtualIdle = require("./virtual-idle");
+const remote = require("./remote");
 
 // Câmera via PipeWire (portal xdg): o preview e o blur dividem o stream com qualquer
 // outro app que também use PipeWire, em vez de travar o /dev/video da PIXY só para si.
@@ -156,6 +158,8 @@ async function jog(req) {
 
 handle("pixy", async (_e, req) => {
   if (!req || !OPS.has(req.op)) throw new Error(`op não permitida: ${req && req.op}`);
+  // mexer na posição ou no zoom tira a câmera do preset (o recall avisa de novo no fim)
+  if (req.op === "goto" || (req.op === "jog" && (req.pan || req.tilt)) || (req.op === "set" && req.name === "zoom_absolute")) setActivePreset(0);
   if (req.op === "jog") return jog(req);
   const res = await call(req);
   if (res && "mode" in res) onReadback(res.mode);
@@ -356,7 +360,7 @@ const isTracking = () => desired === "tracking" && real !== "privacy";
 function appState() {
   // limitações do modelo no modo de vídeo atual (ex.: PIXY sem zoom em 1080p60)
   const blocked = limits(camera.homologada, videoConfig());
-  return { mode: real, desired, idle: real === "standby", blur: blurState, blurConfig: blurConfig(), video: videoConfig(), camera: { ...camera, blocked } };
+  return { mode: real, desired, idle: real === "standby", blur: blurState, blurConfig: blurConfig(), digitalZoom: digitalZoom(), video: videoConfig(), camera: { ...camera, blocked } };
 }
 
 // --- Imagem da privacidade (câmera virtual) ---------------------------------------------
@@ -438,6 +442,8 @@ handle("privacy:clear", () => {
 
 function pushState() {
   syncPrivacy();
+  if (sealed && real !== "privacy") unsealVirtual().catch((e) => logLine("blur", `abrir a câmera ao sair da privacidade: ${e.message}`));
+  schedulePhonebox();
   if (win && !win.isDestroyed()) win.webContents.send("app:state", appState());
   updateTray();
 }
@@ -457,6 +463,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function onReadback(mode) {
   if (!mode || busy) return;
+  if (virtualIdle.wokenByUs({ real, mode, openedAt: cameraOpenedAt, now: Date.now() })) {
+    // A privacidade foi ligada enquanto o app abria a câmera, e abrir tira a PIXY dela.
+    logLine("modo", `abrir a câmera tirou a PIXY da privacidade (${mode}): religando`);
+    applyMode("privacy");
+    return;
+  }
   if (streaming(mode) && !streaming(real) && real !== "privacy" && mode !== desired) {
     // vídeo acabou de abrir e a câmera acordou no padrão: reaplica o desejado
     applyMode(() => desired);
@@ -494,10 +506,50 @@ async function confirmMode(mode, ms) {
   return got;
 }
 
+// --- Posição antes da privacidade ------------------------------------------------------
+// A PIXY recolhe a lente na privacidade e, ao sair, não volta sozinha para onde estava.
+// Ao entrar, o app guarda a posição (pan/tilt/zoom) e o preset ativo em settings.json
+// (sobrevive a reiniciar o app); ao sair, leva a câmera de volta e remarca o preset.
+async function savePrePrivacy() {
+  try {
+    const pos = await call({ op: "position" });
+    if (pos.pan == null && pos.tilt == null) return;
+    const saved = { pan: pos.pan, tilt: pos.tilt, zoom: pos.zoom, preset: activePreset };
+    writeJson("settings.json", { ...readJson("settings.json", {}), beforePrivacy: saved });
+    logLine("privacidade", `posição guardada: pan ${saved.pan}, tilt ${saved.tilt}, zoom ${saved.zoom}, preset ${saved.preset}`);
+  } catch (e) {
+    logLine("privacidade", `não leu a posição: ${e.message}`);
+  }
+}
+
+async function restorePrePrivacy() {
+  const saved = readJson("settings.json", {}).beforePrivacy;
+  if (!saved || (saved.pan == null && saved.tilt == null)) return;
+  const target = { op: "goto", pan: saved.pan, tilt: saved.tilt, ...(saved.zoom != null ? { zoom: saved.zoom } : {}) };
+  // a lente ainda está subindo quando o modo já confirma: o motor pode ignorar o primeiro
+  // pedido; confere e repete algumas vezes
+  for (let i = 0; i < 4; i++) {
+    try {
+      await call(target);
+      await sleep(1500);
+      const pos = await call({ op: "position" });
+      const off = Math.max(Math.abs((pos.pan ?? saved.pan) - saved.pan), Math.abs((pos.tilt ?? saved.tilt) - saved.tilt));
+      if (off <= 2) break;
+    } catch (e) {
+      logLine("privacidade", `volta à posição: ${e.message}`);
+      await sleep(1000);
+    }
+  }
+  setActivePreset(Number.isInteger(saved.preset) ? saved.preset : 0);
+  logLine("privacidade", `voltou à posição de antes (preset ${saved.preset || "nenhum"})`);
+}
+
 async function doApply(mode, notify) {
   if (mode !== "privacy") setDesired(mode);
+  const before = real;
   busy = true;
   try {
+    if (mode === "privacy" && before !== "privacy" && camera.vendorHid) await savePrePrivacy();
     await call({ op: "mode", value: mode });
     let got = await confirmMode(mode, mode === "tracking" ? 1200 : 2500);
     if (mode === "tracking" && got === "privacy") {
@@ -511,6 +563,7 @@ async function doApply(mode, notify) {
     pendingGesture = null;
     pushState();
     if (notify) notifyMode();
+    if (before === "privacy" && got && got !== "privacy" && camera.vendorHid) await restorePrePrivacy();
   } catch (e) {
     if (notify && Notification.isSupported()) new Notification({ title: "PIXY", body: e.message, silent: true }).show();
   } finally {
@@ -602,8 +655,9 @@ handle("camera:holders", () => whoHoldsCamera());
 // --- Câmera virtual com blur ----------------------------------------------------------
 // Janela oculta (blur.html) faz a segmentação e manda frames I420 1280x720 (convertidos
 // na GPU); o ffmpeg escreve no v4l2loopback "EMEET PIXY (virtual)". Ela fica sempre
-// transmitindo enquanto o app roda; "blur" só liga e desliga o efeito, ao vivo, sem o
-// Meet e afins perderem a câmera.
+// no ar enquanto o app roda; "blur" só liga e desliga o efeito, ao vivo, sem o Meet e
+// afins perderem a câmera. Sem ninguém lendo, ela fica ociosa (ver "Câmera virtual
+// ociosa" abaixo): a PIXY é solta e só um quadro preto por segundo mantém o device.
 // Qualidade do vídeo (preview e blur): modo nativo da câmera, escolhido no app.
 const VIDEO_DEFAULT = { width: 1280, height: 720, fps: 30 };
 // Por câmera: cada uma tem os seus modos (a integrada de um notebook pode ir só até 720p30).
@@ -680,6 +734,7 @@ function startFfmpeg() {
     "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", `${out.width}x${out.height}`, "-framerate", String(out.fps), "-i", "-",
     "-c:v", "rawvideo", "-pix_fmt", "yuv420p", "-f", "v4l2", dev,
   ], { stdio: ["pipe", "ignore", "pipe"] });
+  ffmpegOut = out;
   fs.writeFileSync(VIRTUAL_MARKER, JSON.stringify({ device: dev, pid: ffmpeg.pid, ...out }));
   let err = "";
   ffmpeg.on("error", (e) => {
@@ -701,16 +756,46 @@ function startFfmpeg() {
 
 on("blur:frame", (e, buffer) => {
   if (!blurWin || e.sender !== blurWin.webContents) return;
+  if (idleWriter) stopIdleWriter(); // o primeiro quadro real substitui o preto da espera
   if (!ffmpeg) {
     logLine("blur", "primeiro frame: iniciando ffmpeg");
     startFfmpeg();
   }
+  const frame = Buffer.from(buffer);
+  if (sealed) sealedFrame = frame;
+  if (previewClients.size && ffmpegOut) feedPreview(frame, ffmpegOut);
   if (!ffmpeg || ffmpegBusy) return; // ffmpeg atrasado: descarta o frame em vez de acumular
-  if (!ffmpeg.stdin.write(Buffer.from(buffer))) {
+  if (!ffmpeg.stdin.write(frame)) {
     ffmpegBusy = true;
     ffmpeg.stdin.once("drain", () => (ffmpegBusy = false));
   }
 });
+
+// --- Preview remoto (PhoneBox) ------------------------------------------------------------
+// Uma conexão no socket que manda "preview" recebe uma linha JSON {width, height} e depois
+// os mesmos quadros I420 que vão para a câmera virtual (desfoque, zoom digital, privacidade).
+// Não lê o /dev/video11: o v4l2loopback aceita um leitor só, e ele é da call. Enquanto houver
+// preview, a câmera virtual não dorme. Leitor lento perde quadros inteiros, nunca pedaços.
+const previewClients = new Set(); // { conn, busy, dims }
+function addPreviewClient(conn) {
+  const c = { conn, busy: false, dims: null };
+  previewClients.add(c);
+  const drop = () => previewClients.delete(c) && logLine("preview", `preview remoto saiu (${previewClients.size} restantes)`);
+  conn.on("close", drop);
+  conn.on("error", drop);
+  logLine("preview", "preview remoto conectado");
+  lastWatchedAt = Date.now();
+  if (idleNow) wakeVirtual().catch((e) => logLine("preview", `acordar a câmera virtual: ${e.message}`));
+}
+function feedPreview(frame, { width, height }) {
+  const dims = `${width}x${height}`;
+  for (const c of previewClients) {
+    if (c.dims && c.dims !== dims) { c.conn.destroy(); continue; } // tamanho mudou: o leitor reconecta
+    if (!c.dims) { c.dims = dims; c.conn.write(JSON.stringify({ width, height }) + "\n"); }
+    if (c.busy) continue;
+    if (!c.conn.write(frame)) { c.busy = true; c.conn.once("drain", () => (c.busy = false)); }
+  }
+}
 handle("video:get", async () => {
   let modes = [];
   try {
@@ -732,8 +817,18 @@ handle("video:set", async (_e, v) => {
 });
 
 handle("blur:config", () => {
-  privacySent = privacyActive();
-  return { ...blurConfig(), preview: blurPreviewOn, effect: blurState.on, privacy: privacySent, privacyImage: privacyImageBuffer() };
+  // Saindo da privacidade, a janela nova segue com a imagem até o fim do atraso (privacyHold).
+  privacySent = privacyActive() || Boolean(privacyHold);
+  return { ...blurConfig(), preview: blurPreviewOn, effect: blurState.on, privacy: privacySent, privacyImage: privacyImageBuffer(), digitalZoom: digitalZoom() };
+});
+// Zoom digital da câmera virtual (1–3×, por cima do zoom da câmera): recorte do centro
+// do quadro feito na janela do blur. Guardado para valer de novo ao reabrir.
+const digitalZoom = () => Math.max(1, Math.min(3, Number(readJson("settings.json", {}).digitalZoom) || 1));
+handle("app:digital-zoom", (_e, factor) => {
+  const v = Math.max(1, Math.min(3, Number(factor) || 1));
+  writeJson("settings.json", { ...readJson("settings.json", {}), digitalZoom: v });
+  if (blurWin) blurWin.webContents.send("blur:config", { digitalZoom: v });
+  return v;
 });
 handle("app:blur-config", (_e, patch) => {
   const next = { ...blurConfig() };
@@ -754,6 +849,8 @@ on("blur:preview", (e, buffer) => {
 on("blur:status", async (e, s) => {
   if (!blurWin || e.sender !== blurWin.webContents) return;
   if (!s.error) logLine("blur", JSON.stringify(s));
+  // Câmera aberta logo depois da privacidade: ela acorda em standard sem passar por ociosa.
+  if (s.label && desired === "tracking" && real === "standard") applyMode(() => desired);
   if (s.noFrames || s.error) {
     // Sem imagem (alguém segurando a câmera) ou erro ao abrir (ex.: preview e blur
     // pedindo a câmera ao portal no mesmo instante): mostra o motivo e tenta de novo.
@@ -761,15 +858,49 @@ on("blur:status", async (e, s) => {
     // A câmera pode voltar (o acesso remoto solta, o outro app fecha): reabre a janela
     // da câmera virtual, que pede a câmera de novo.
     clearTimeout(blurRetry);
-    blurRetry = setTimeout(() => virtualWanted && restartVirtual(), 5000);
+    blurRetry = setTimeout(() => virtualWanted && !idleNow && restartVirtual(), 5000);
   }
   setBlurState(s);
 });
 
+// --- Câmera virtual em privacidade -------------------------------------------------------
+// Abrir o vídeo da PIXY tira ela da privacidade (é do firmware). Então, com a câmera em
+// privacidade, a janela da câmera virtual roda "lacrada": gera a imagem da privacidade (ou
+// preto) sem abrir a câmera, que só abre quando a privacidade é desligada.
+let sealed = false; // a janela atual está rodando sem a câmera
+let sealedFrame = null; // último quadro lacrado: segura a imagem enquanto a câmera abre
+let cameraOpenedAt = 0; // quando o app abriu a câmera pela última vez
+const inPrivacy = () => camera.vendorHid && real === "privacy";
+
+// Único caminho para pôr a câmera virtual no ar: lê o modo na hora, porque o poll é de 2 s.
+async function openVirtual() {
+  if (camera.vendorHid) await call({ op: "mode" }).then((s) => onReadback(s.mode)).catch(() => {});
+  await pinFormat();
+  if (!idleNow) startVirtual();
+}
+// Saiu da privacidade com alguém assistindo: troca a janela lacrada pela da câmera sem
+// derrubar o ffmpeg (os apps continuam com o device e veem a imagem até o primeiro quadro).
+async function unsealVirtual() {
+  sealed = false;
+  if (!blurWin) return;
+  logLine("blur", "saiu da privacidade: abrindo a câmera");
+  blurWin.destroy();
+  blurWin = null;
+  stopIdleWriter();
+  idleWriter = setInterval(writeIdleFrame, 200);
+  await openVirtual();
+}
+
 function startVirtual() {
   virtualWanted = true;
   if (blurWin) return blurState;
-  setBlurState({ on: Boolean(readJson("settings.json", {}).blur), running: false, fps: null, error: null });
+  sealed = inPrivacy();
+  if (sealed) logLine("blur", "câmera em privacidade: transmitindo sem abrir a câmera");
+  else {
+    sealedFrame = sealedFrame && idleWriter ? sealedFrame : null;
+    cameraOpenedAt = Date.now();
+  }
+  setBlurState({ on: Boolean(readJson("settings.json", {}).blur), running: false, idle: false, fps: null, error: null });
   blurWin = new BrowserWindow({
     show: false,
     width: 320,
@@ -785,7 +916,7 @@ function startVirtual() {
   const v = videoConfig();
   const o = blurOutput(v);
   const card = encodeURIComponent(camera.card || "EMEET PIXY");
-  blurWin.loadURL(`app://pixy/src/blur.html?cw=${v.width}&ch=${v.height}&fps=${v.fps}&w=${o.width}&h=${o.height}&card=${card}`);
+  blurWin.loadURL(`app://pixy/src/blur.html?cw=${v.width}&ch=${v.height}&fps=${v.fps}&w=${o.width}&h=${o.height}&card=${card}${sealed ? "&sealed=1" : ""}`);
   const w = blurWin;
   w.on("closed", () => {
     if (blurWin === w) blurWin = null; // uma janela antiga fechando não apaga a nova
@@ -795,6 +926,9 @@ function startVirtual() {
 
 function stopVirtual() {
   virtualWanted = false;
+  sealed = false;
+  idleNow = false;
+  stopIdleWriter();
   clearTimeout(blurRetry);
   if (blurWin) blurWin.destroy();
   blurWin = null;
@@ -804,11 +938,99 @@ function stopVirtual() {
 }
 
 async function restartVirtual() {
+  idleNow = false;
+  lastWatchedAt = Date.now();
+  stopIdleWriter();
+  sealed = false;
   if (blurWin) blurWin.destroy();
   blurWin = null;
   stopFfmpeg();
-  await pinFormat();
-  startVirtual();
+  await openVirtual();
+}
+
+// --- Câmera virtual ociosa -------------------------------------------------------------
+// Sem nenhum app lendo a câmera virtual, a PIXY aberta + segmentação a 30 fps custavam
+// ~90% de um núcleo 24 h por dia (medido em 27/11/2026). Ociosa, a janela do blur fecha
+// (a PIXY fica livre e o tracking descansa) e o processo principal mantém o ffmpeg com um
+// quadro preto por segundo: o device segue com writer e continua listado nos apps. Um
+// leitor no device (fuser, a cada 3 s) ou o preview "Virtual" aberto trazem o blur de
+// volta; o preto só sai quando chega o primeiro quadro real, sem intervalo sem writer.
+const IDLE_GRACE_MS = 15000;
+let idleNow = false;
+let idleWriter = null;
+let lastWatchedAt = Date.now();
+let ffmpegOut = null; // tamanho com que o ffmpeg atual foi aberto
+let watchingVirtual = false;
+let lastWatchWhy = null;
+
+// Processos do próprio app (Electron e auxiliares) não contam como leitor.
+function ourPids() {
+  return new Set([process.pid, ...app.getAppMetrics().map((m) => m.pid), ffmpeg && ffmpeg.pid, pin && pin.pid].filter(Boolean));
+}
+function virtualReaders(dev) {
+  // fuser sai com 1 quando ninguém segura o device: não é erro.
+  return new Promise((resolve) => {
+    execFile("fuser", [dev], (_err, stdout) => resolve(virtualIdle.readersFrom(stdout || "", ourPids())));
+  });
+}
+function writeIdleFrame() {
+  if (!ffmpeg) startFfmpeg();
+  if (!ffmpeg || ffmpegBusy || !ffmpegOut) return;
+  const black = virtualIdle.blackI420(ffmpegOut.width, ffmpegOut.height);
+  const frame = !idleNow && sealedFrame && sealedFrame.length === black.length ? sealedFrame : black;
+  if (previewClients.size) feedPreview(frame, ffmpegOut);
+  if (!ffmpeg.stdin.write(frame)) {
+    ffmpegBusy = true;
+    ffmpeg.stdin.once("drain", () => (ffmpegBusy = false));
+  }
+}
+function stopIdleWriter() {
+  clearInterval(idleWriter);
+  idleWriter = null;
+}
+function sleepVirtual() {
+  idleNow = true;
+  sealed = false;
+  sealedFrame = null;
+  clearTimeout(blurRetry);
+  writeIdleFrame(); // o preto entra antes de a janela do blur fechar
+  idleWriter = setInterval(writeIdleFrame, 1000);
+  if (blurWin) blurWin.destroy();
+  blurWin = null;
+  stopPin();
+  logLine("blur", "ociosa: nenhum app lendo a câmera virtual; PIXY liberada");
+  setBlurState({ running: true, idle: true, fps: null, error: null });
+}
+async function wakeVirtual() {
+  idleNow = false;
+  lastWatchedAt = Date.now();
+  logLine("blur", "app abriu a câmera virtual: retomando a imagem");
+  if (virtualWanted) await openVirtual(); // o preto segue até o primeiro quadro real
+}
+async function watchVirtual() {
+  if (!virtualWanted || watchingVirtual) return;
+  const dev = findBlurDevice();
+  if (!dev) return;
+  watchingVirtual = true;
+  try {
+    // O preview "Virtual" só conta com a janela à vista: o renderer religa o preview salvo
+    // mesmo escondido no tray, e aí a câmera virtual nunca descansava.
+    const previewSeen = blurPreviewOn && win && !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+    const readers = await virtualReaders(dev);
+    const watched = previewSeen || readers.length > 0 || previewClients.size > 0;
+    const why = readers.length ? `leitores ${readers.join(",")}` : previewSeen ? "preview aberto" : previewClients.size ? "preview remoto" : "ninguém";
+    if (why !== lastWatchWhy) logLine("blur", `câmera virtual: ${why}`);
+    lastWatchWhy = why;
+    const now = Date.now();
+    if (watched) lastWatchedAt = now;
+    const step = virtualIdle.nextIdleStep({ idle: idleNow, watched, lastWatchedAt, now, graceMs: IDLE_GRACE_MS });
+    if (step === "wake") await wakeVirtual();
+    else if (step === "sleep" && blurWin) sleepVirtual();
+  } catch (e) {
+    logLine("blur", `vigia da câmera virtual: ${e.message}`);
+  } finally {
+    watchingVirtual = false;
+  }
 }
 
 // --- Fixar o formato da câmera ----------------------------------------------------------
@@ -819,6 +1041,7 @@ async function restartVirtual() {
 let pin = null;
 async function pinFormat() {
   stopPin();
+  if (inPrivacy()) return; // o pin também abre a câmera
   const v = videoConfig();
   const { modes } = await call({ op: "modes" }).catch(() => ({ modes: [] }));
   const m = modes.find((x) => x.width === v.width && x.height === v.height);
@@ -826,6 +1049,8 @@ async function pinFormat() {
   const { node } = await call({ op: "node" }).catch(() => ({}));
   if (!node) return;
   await sleep(300); // a câmera anterior soltando o nó
+  if (inPrivacy()) return; // ligada enquanto esperava
+  cameraOpenedAt = Date.now();
   const p = spawn("gst-launch-1.0", [
     "-q", "pipewiresrc", `target-object=${node}`,
     "stream-properties=props,media.type=Video,media.category=Capture,media.role=Camera",
@@ -1152,6 +1377,118 @@ function runToggle(argv) {
   return true;
 }
 
+// --- Controle remoto (socket: pixy-toggle, PhoneBox) ----------------------------------
+// Os comandos chegam em linhas (ver remote.js). O celular manda o joystick a cada ~300 ms
+// enquanto ele está fora do centro, e o helper para o motor com 0,4 s sem comando: entre
+// um e outro, o app repete o último movimento e só para quando o celular fica
+// REMOTE_HOLD_MS em silêncio. Conexão caída no meio do gesto não deixa a câmera andando.
+const REMOTE_HOLD_MS = 900;
+const REMOTE_SPEED = 60; // °/s, o padrão do joystick da janela
+let remoteJog = null; // { pan, tilt, until }
+let remoteTimer = null;
+
+function stopRemoteJog(force = false) {
+  clearInterval(remoteTimer);
+  remoteTimer = null;
+  const was = remoteJog;
+  remoteJog = null;
+  if (was || force) call({ op: "stop" }).catch(() => {});
+}
+
+function remoteTick() {
+  if (!remoteJog) return;
+  if (Date.now() > remoteJog.until) return stopRemoteJog(true);
+  jog({ op: "jog", pan: remoteJog.pan, tilt: remoteJog.tilt, max_speed: REMOTE_SPEED });
+}
+
+function startRemoteJog(pan, tilt) {
+  if (!camera.ptz.pan && !camera.ptz.tilt) return;
+  setActivePreset(0);
+  // mão no joystick: o tracking brigaria com ele
+  if (!remoteJog && camera.vendorHid && isTracking()) applyMode("standard").catch(() => {});
+  remoteJog = { pan, tilt, until: Date.now() + REMOTE_HOLD_MS };
+  if (!remoteTimer) remoteTimer = setInterval(remoteTick, 100);
+  remoteTick();
+}
+
+function runRemote(line) {
+  const c = remote.parseCommand(line);
+  if (!c) return logLine("remoto", `comando ignorado: ${line.trim().slice(0, 40)}`);
+  if (c.cmd === "toggle") return runToggle([`--toggle=${c.what}`]);
+  if (c.cmd === "jog") return startRemoteJog(c.pan, c.tilt);
+  if (c.cmd === "stop") return stopRemoteJog(true);
+  if (c.cmd === "center") {
+    stopRemoteJog();
+    setActivePreset(0);
+    return (isTracking() ? applyMode("standard") : Promise.resolve())
+      .then(() => call({ op: "goto", pan: 0, tilt: 0 }))
+      .catch((e) => logLine("remoto", `centralizar: ${e.message}`));
+  }
+  // preset e zoom: quem aplica é a janela, como pela interface (imagem, blur, zoom digital)
+  if (win && !win.isDestroyed()) win.webContents.send("app:remote", c);
+}
+
+// --- Estado no PhoneBox ----------------------------------------------------------------
+// Com settings.json "phonebox": { "url": "http://127.0.0.1:8775" } (e "token", se o agente
+// pedir), o app manda o estado a cada mudança: POST /api/push/pixy-* (ver remote.js). Sem
+// essa chave, nada sai daqui.
+let phoneboxSent = {};
+let phoneboxZoom = null;
+let activePreset = 0; // preset em que a câmera está (0 = nenhum), mostrado no PhoneBox
+let phoneboxTimer = null;
+let phoneboxFailing = false;
+
+function phoneboxConfig() {
+  const pb = readJson("settings.json", {}).phonebox;
+  if (!pb || typeof pb.url !== "string" || !/^https?:\/\/[^\s]+$/i.test(pb.url)) return null;
+  return { url: pb.url.replace(/\/+$/, ""), token: typeof pb.token === "string" ? pb.token : "" };
+}
+
+function pushPhonebox(online = true) {
+  const pb = phoneboxConfig();
+  if (!pb) return Promise.resolve();
+  const values = remote.phoneboxValues({
+    online,
+    mode: real === "privacy" ? "privacy" : desired,
+    tracking: isTracking(),
+    blur: blurState.on,
+    zoom: phoneboxZoom,
+    preset: activePreset,
+  });
+  const headers = { "content-type": "application/json", ...(pb.token ? { authorization: `Bearer ${pb.token}` } : {}) };
+  return Promise.all(remote.changedValues(values, phoneboxSent).map(async ([key, value]) => {
+    phoneboxSent[key] = value;
+    try {
+      const r = await fetch(`${pb.url}/api/push/${key}`, {
+        method: "POST", headers, body: JSON.stringify({ value }), signal: AbortSignal.timeout(2000),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      phoneboxFailing = false;
+    } catch (e) {
+      if (phoneboxSent[key] === value) delete phoneboxSent[key]; // vai de novo na próxima mudança
+      if (!phoneboxFailing) logLine("phonebox", `${pb.url}: ${e.message}`);
+      phoneboxFailing = true;
+    }
+  }));
+}
+
+// Várias mudanças seguidas (slider de zoom, troca de modo) viram um envio só.
+function schedulePhonebox() {
+  clearTimeout(phoneboxTimer);
+  phoneboxTimer = setTimeout(() => pushPhonebox(), 150);
+}
+function setActivePreset(n) {
+  if (n === activePreset) return;
+  activePreset = n;
+  schedulePhonebox();
+}
+on("app:preset", (_e, n) => setActivePreset(Number.isInteger(n) && n >= 1 && n <= 4 ? n : 0));
+on("app:zoom", (_e, v) => {
+  if (!Number.isFinite(v)) return;
+  phoneboxZoom = Math.round(v);
+  schedulePhonebox();
+});
+
 // Nenhuma página do app navega para outro lugar nem abre janela: um link ou bug que
 // tentasse levaria junto a ponte de IPC.
 app.on("web-contents-created", (_e, wc) => {
@@ -1174,14 +1511,33 @@ function listenToggles() {
   } catch {}
   const server = net.createServer((conn) => {
     conn.setEncoding("utf8");
+    let buf = "";
+    let streaming = false; // "preview": a conexão passa a receber quadros (ver addPreviewClient)
     conn.on("data", (d) => {
-      for (const what of d.split("\n")) if (what.trim()) runToggle([`--toggle=${what.trim()}`]);
+      if (streaming) return;
+      buf += d;
+      if (buf.length > 4096) return conn.destroy(); // ninguém manda isso tudo de comando
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (line.trim() === "preview") {
+          streaming = true;
+          conn.setEncoding("binary"); // daqui em diante só sai vídeo
+          return addPreviewClient(conn);
+        }
+        if (line.trim()) runRemote(line);
+      }
     });
+    conn.on("end", () => !streaming && buf.trim() && runRemote(buf));
     conn.on("error", () => {});
   });
   server.on("error", (e) => console.error(`socket ${SOCKET}: ${e.message}`));
   server.listen(SOCKET);
-  app.on("will-quit", () => server.close());
+  app.on("will-quit", () => {
+    server.close();
+    stopRemoteJog();
+    pushPhonebox(false); // melhor esforço: o painel mostra o app fechado
+  });
 }
 
 app.whenReady().then(async () => {
@@ -1208,6 +1564,7 @@ app.whenReady().then(async () => {
   tray = new Tray(nativeImage.createFromPath(path.join(ASSETS, "tray.png")));
   updateTray();
   listenToggles();
+  schedulePhonebox();
   try {
     installHelpers();
     if (autostartEnabled()) setAutostart(true); // regrava: o caminho do app pode ter mudado
@@ -1233,8 +1590,8 @@ app.whenReady().then(async () => {
   watchCamera();
   setInterval(watchCamera, 3000);
   runToggle(process.argv); // aberto pelo pixy-toggle com o app fechado
-  await pinFormat();
-  startVirtual(); // câmera virtual sempre no ar, com ou sem o efeito
+  await openVirtual(); // câmera virtual sempre no ar, com ou sem o efeito
+  setInterval(watchVirtual, 3000); // ociosa sem leitor, de volta com leitor
   setTimeout(() => runDiagnose().catch(() => {}), 1500); // dá tempo de o helper subir
   setupUpdates();
 });

@@ -24,6 +24,9 @@ let blurPx = 18;
 let edge = 0.55; // centro do recorte: maior = recorta mais justo, menor = leva mais do entorno
 let previewOn = false;
 let effect = true;
+// Zoom digital (1–3×): recorta o centro do quadro da câmera antes de tudo, então o recorte
+// da pessoa, o blur e a saída já saem ampliados. Vale só para a câmera virtual.
+let digitalZoom = 1;
 // Modo privacidade: a câmera física manda preto; aqui a saída vira uma imagem escolhida
 // (ou um cartão padrão). Os quadros pretos continuam chegando e servem de relógio.
 let privacy = false;
@@ -42,6 +45,16 @@ function applyConfig(c) {
   if (c.blur != null) blurPx = Math.max(2, Math.min(60, Number(c.blur)));
   if (c.edge != null) edge = Math.max(0.2, Math.min(0.85, Number(c.edge)));
   if (c.preview != null) previewOn = Boolean(c.preview);
+  if (c.digitalZoom != null) digitalZoom = Math.max(1, Math.min(3, Number(c.digitalZoom) || 1));
+}
+
+// Retângulo do quadro de origem a usar: o centro, 1/digitalZoom de cada lado.
+function cropOf(frame) {
+  const fw = frame.displayWidth;
+  const fh = frame.displayHeight;
+  const w = fw / digitalZoom;
+  const h = fh / digitalZoom;
+  return [(fw - w) / 2, (fh - h) / 2, w, h];
 }
 window.pixyBlur.onConfig(applyConfig);
 
@@ -277,21 +290,43 @@ function drawPrivacyImage() {
   outCtx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
 }
 
-function composite(src) {
+function composite(src, crop) {
   outCtx.filter = `blur(${blurPx}px)`;
   // Desenha um pouco maior para o blur não escurecer as bordas do quadro.
-  outCtx.drawImage(src, -blurPx, -blurPx, W + 2 * blurPx, H + 2 * blurPx);
+  outCtx.drawImage(src, ...crop, -blurPx, -blurPx, W + 2 * blurPx, H + 2 * blurPx);
   outCtx.filter = "none";
   personCtx.globalCompositeOperation = "copy";
-  personCtx.drawImage(src, 0, 0, W, H);
+  personCtx.drawImage(src, ...crop, 0, 0, W, H);
   personCtx.globalCompositeOperation = "destination-in";
   personCtx.imageSmoothingQuality = "high";
   personCtx.drawImage(mask, 0, 0, W, H);
   outCtx.drawImage(person, 0, 0);
 }
 
+// Câmera em privacidade: abrir o vídeo tiraria a PIXY dela. A janela gera a imagem da
+// privacidade (ou preto, com ela desligada) no próprio relógio, sem pedir a câmera; ao sair
+// da privacidade o processo principal troca esta janela por uma normal.
+const SEALED_FPS = 10;
+function runSealed() {
+  const i420 = new I420Reader(W, H);
+  const tick = () => {
+    if (privacy) privacyImage ? drawPrivacyImage() : drawPrivacyCard();
+    else {
+      outCtx.fillStyle = "#000";
+      outCtx.fillRect(0, 0, W, H);
+    }
+    const yuv = i420.read(out);
+    if (yuv) window.pixyBlur.frame(yuv);
+    sendPreview();
+  };
+  tick();
+  setInterval(tick, 1000 / SEALED_FPS);
+  window.pixyBlur.status({ running: true, fps: SEALED_FPS });
+}
+
 async function main() {
   applyConfig(await window.pixyBlur.getConfig());
+  if (q.get("sealed")) return runSealed();
   const [stream, segmenter] = await Promise.all([
     openCamera().then((s) => (console.warn("blur: câmera aberta"), s)),
     createSegmenter().then((s) => (console.warn("blur: segmentador pronto"), s)),
@@ -323,10 +358,11 @@ async function main() {
     srcFrames++;
     try {
       let t0 = performance.now();
+      const crop = cropOf(frame);
       // Recorte a cada dois quadros: a silhueta quase não muda em 33 ms e a inferência
       // é a etapa mais cara; no quadro do meio a máscara anterior é reaproveitada.
       if (!privacy && effect && segTick++ % 2 === 0) {
-        smallCtx.drawImage(frame, 0, 0, MW, MH);
+        smallCtx.drawImage(frame, ...crop, 0, 0, MW, MH);
         segmenter.segmentForVideo(small, performance.now(), (result) => {
           const m = result.confidenceMasks && result.confidenceMasks[0];
           if (m) updateMask(m.getAsFloat32Array());
@@ -334,8 +370,8 @@ async function main() {
       }
       let t1 = performance.now(); t.seg += t1 - t0; t0 = t1;
       if (privacy) privacyImage ? drawPrivacyImage() : drawPrivacyCard();
-      else if (effect) composite(frame);
-      else outCtx.drawImage(frame, 0, 0, W, H); // sem efeito: só ajusta ao tamanho de saída
+      else if (effect) composite(frame, crop);
+      else outCtx.drawImage(frame, ...crop, 0, 0, W, H); // sem efeito: recorte do zoom digital e tamanho de saída
       t1 = performance.now(); t.comp += t1 - t0; t0 = t1;
       const yuv = i420.read(out);
       t1 = performance.now(); t.read += t1 - t0; t0 = t1;

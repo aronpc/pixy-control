@@ -6,7 +6,7 @@ export default [
   js.configs.recommended,
   {
     // processo principal, preloads e módulos Node
-    files: ["src/main.js", "src/shortcuts.js", "src/cameras.js", "src/*preload.js", "tests/**/*.js", "build/**/*.js"],
+    files: ["src/main.js", "src/shortcuts.js", "src/cameras.js", "src/virtual-idle.js", "src/remote.js", "src/*preload.js", "tests/**/*.js", "build/**/*.js"],
     languageOptions: { sourceType: "commonjs", globals: { ...globals.node } },
   },
   {

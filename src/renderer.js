@@ -218,7 +218,7 @@ async function loadControls() {
   controls = res.controls;
   renderImage();
   const zoom = controls.find((c) => c.name === "zoom_absolute");
-  if (zoom) showZoom(zoom.value);
+  if (zoom) showHwZoom(zoom.value);
 }
 
 $("resetImage").addEventListener("click", async () => {
@@ -237,18 +237,43 @@ $("resetImage").addEventListener("click", async () => {
 });
 
 // --- Zoom e velocidade --------------------------------------------------------------
-let zoom = 100;
+// Até o máximo da câmera (PIXY: 150 = 1,5×) o zoom é dela; acima disso, até 3×, a câmera
+// virtual recorta o centro do quadro (zoom digital: só na "EMEET PIXY (virtual)", não em
+// quem abre a câmera direto). O slider mostra o total: zoom da câmera × fator digital.
+const ZOOM_MAX = 300;
+let zoom = 100; // total, em % (100 = 1×)
+let digital = 1; // fator digital por cima do zoom da câmera
+const hwZoomMax = () => {
+  const c = controls.find((x) => x.name === "zoom_absolute");
+  return c ? c.max : 100;
+};
 function showZoom(v) {
+  if (v !== zoom) window.pixy.reportZoom(v);
   zoom = v;
   $("zoom").value = v;
-  $("zoomVal").textContent = (v / 100).toFixed(2).replace(/0$/, "") + "×";
+  $("zoomVal").textContent = (v / 100).toFixed(2).replace(/0$/, "") + "×" + (v > hwZoomMax() ? " (digital)" : "");
+}
+// Leitura da câmera (só o zoom dela): soma o digital que está valendo.
+const showHwZoom = (hw) => showZoom(Math.round(hw * digital));
+function setDigital(d) {
+  d = Math.round(Math.max(1, Math.min(3, d)) * 100) / 100;
+  if (d === digital) return;
+  digital = d;
+  window.pixy.setDigitalZoom(d).catch(() => {});
 }
 let zoomTimer;
-function setZoom(v) {
-  v = Math.max(100, Math.min(150, Math.round(v)));
+// now: aplica já (controle remoto com a janela oculta, onde o timer atrasaria até 1 s).
+function setZoom(v, now = false) {
+  v = Math.max(100, Math.min(ZOOM_MAX, Math.round(v)));
   showZoom(v);
+  const hw = Math.min(v, hwZoomMax());
+  const apply = () => {
+    call("set", { name: "zoom_absolute", value: hw }).catch(() => {});
+    setDigital(v / hw);
+  };
   clearTimeout(zoomTimer);
-  zoomTimer = setTimeout(() => call("set", { name: "zoom_absolute", value: v }).catch(() => {}), 40);
+  if (now) apply();
+  else zoomTimer = setTimeout(apply, 40);
 }
 $("zoom").addEventListener("input", (e) => setZoom(+e.target.value));
 $("zoom").addEventListener("change", (e) => e.target.blur());
@@ -396,7 +421,7 @@ function showPos(p) {
   const y = (TILT[1] - p.tilt) / (TILT[1] - TILT[0]);
   $("mapDot").style.left = `${Math.max(0, Math.min(1, x)) * 100}%`;
   $("mapDot").style.top = `${Math.max(0, Math.min(1, y)) * 100}%`;
-  if (p.zoom != null && document.activeElement !== $("zoom")) showZoom(p.zoom);
+  if (p.zoom != null && document.activeElement !== $("zoom")) showHwZoom(p.zoom);
 }
 
 async function goto(target) {
@@ -421,9 +446,10 @@ function renderPresets() {
     b.className = p ? "" : "empty";
     b.innerHTML = `Preset ${n}<small></small>`;
     b.querySelector("small").textContent = p
-      ? `${Math.round(p.pan)}° / ${Math.round(p.tilt)}° · ${(p.zoom / 100).toFixed(1)}×`
+      ? `${Math.round(p.pan)}° / ${Math.round(p.tilt)}° · ${((p.zoom * (p.digital || 1)) / 100).toFixed(1)}×` +
+        (p.mode === "tracking" ? " · tracking" : "") + (p.blur && p.blur.on ? " · blur" : "")
       : "Shift+" + n + " ou botão direito salva";
-    b.title = "Clique: ir · Botão direito: salvar a posição atual";
+    b.title = "Clique: aplica · Botão direito: salva posição, zoom, modo, blur, imagem e ajustes da câmera";
     b.addEventListener("click", () => recallPreset(n));
     b.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -433,18 +459,97 @@ function renderPresets() {
   }
 }
 
+// Preset = tudo o que está configurado agora: posição e zoom, modo (padrão/tracking),
+// blur (ligado, intensidade, borda), controles de imagem (V4L2) e os ajustes do fabricante.
+// Fica de fora o que reabre a câmera (resolução/FPS) e o que é do app (atalhos, imagem da
+// privacidade). Presets antigos, só com posição, continuam valendo.
+const PRESET_VENDOR = ["target", "gesture", "hflip", "vflip", "autorotate", "audio", "privacy_delay"];
 async function savePreset(n) {
-  const p = await call("position");
-  presets[n] = { pan: p.pan, tilt: p.tilt, zoom: p.zoom };
+  const vendorHid = Boolean(app.camera && app.camera.vendorHid);
+  const [p, st, list, vendor] = await Promise.all([
+    call("position"),
+    window.pixy.getApp(),
+    call("list").catch(() => ({ controls: [] })),
+    vendorHid ? call("state").catch(() => ({})) : Promise.resolve({}),
+  ]);
+  const image = {};
+  for (const c of list.controls || []) if (!PTZ_CONTROLS.has(c.name) && !c.readonly) image[c.name] = c.value;
+  const camera = {};
+  for (const k of PRESET_VENDOR) if (vendor[k] != null) camera[k] = vendor[k];
+  presets[n] = {
+    pan: p.pan, tilt: p.tilt, zoom: p.zoom, digital,
+    mode: st.desired,
+    blur: { on: Boolean(st.blur && st.blur.on), ...(st.blurConfig || {}) },
+    image,
+    camera,
+  };
   await window.pixy.savePresets(presets);
   renderPresets();
+  toast(`Preset ${n} salvo: posição, zoom, modo, blur, imagem e ajustes da câmera.`);
 }
+
+// Imagem: automáticos (menus e liga/desliga) antes dos manuais, relendo entre os dois,
+// porque com o automático ligado o manual fica inativo e a câmera recusa mudá-lo.
+async function applyImage(values) {
+  const apply = async (pick) => {
+    for (const c of controls) {
+      if (!(c.name in values) || PTZ_CONTROLS.has(c.name) || c.readonly || c.inactive || !pick(c)) continue;
+      if (c.value === values[c.name]) continue;
+      await call("set", { name: c.name, value: values[c.name] }).catch(() => {});
+    }
+  };
+  await loadControls();
+  await apply((c) => c.type !== "int");
+  await loadControls();
+  await apply((c) => c.type === "int");
+  await loadControls();
+}
+
+async function applyVendor(want) {
+  const cur = await call("state").catch(() => ({}));
+  const set = {
+    target: (v) => call("target", { value: v }),
+    gesture: (v) => call("gesture", { value: v }),
+    hflip: (v) => call("feature", { name: "hflip", value: v }),
+    vflip: (v) => call("feature", { name: "vflip", value: v }),
+    autorotate: (v) => call("feature", { name: "autorotate", value: v }),
+    audio: (v) => call("audio", { value: v }),
+    privacy_delay: (v) => call("privacy_delay", { value: v }),
+  };
+  for (const k of PRESET_VENDOR) {
+    if (!(k in want) || cur[k] === want[k]) continue;
+    showState(await set[k](want[k]).catch(() => cur));
+  }
+}
+
 async function recallPreset(n) {
   const p = presets[n];
   if (!p) return toast(`Preset ${n} vazio: Shift+${n} salva a posição atual.`);
-  showZoom(p.zoom);
-  await goto(p);
+  // Em privacidade a lente está recolhida e o motor não obedece: sai antes, já no modo do
+  // preset (ou no de antes da privacidade).
+  if (app.mode === "privacy" && app.camera && app.camera.vendorHid) await setMode(p.mode || app.desired || "standard");
+  setDigital(p.digital || 1);
+  showHwZoom(p.zoom);
+  if (p.blur) {
+    const cfg = {};
+    if (Number.isFinite(+p.blur.blur)) cfg.blur = +p.blur.blur;
+    if (Number.isFinite(+p.blur.edge)) cfg.edge = +p.blur.edge;
+    if (Object.keys(cfg).length) showBlurConfig(await window.pixy.setBlurConfig(cfg));
+    showBlur(await window.pixy.setBlur(Boolean(p.blur.on)));
+  }
+  if (p.image) await applyImage(p.image);
+  if (p.camera && app.camera && app.camera.vendorHid) await applyVendor(p.camera);
+  await goto(p); // sai do tracking para ir à posição
+  if (p.mode && app.camera && app.camera.vendorHid && p.mode !== app.desired) await setMode(p.mode);
+  window.pixy.reportPreset(+n); // por último: o goto acima apaga o preset ativo
 }
+
+// Controle remoto (PhoneBox, pixy-toggle): preset e zoom chegam aqui para valer como se
+// fossem feitos na interface. Joystick, centro e toggles o processo principal resolve.
+window.pixy.onRemote((c) => {
+  if (c.cmd === "preset") recallPreset(c.n).catch(() => {});
+  else if (c.cmd === "zoom") setZoom(c.value, true);
+});
 
 // Posição: rápido enquanto há movimento, devagar parado.
 let polling = false;
@@ -703,7 +808,9 @@ function showBlur(b) {
   st.classList.toggle("err", Boolean(b.error));
   st.textContent = b.error
     ? b.error
-    : b.running
+    : b.idle
+      ? `"EMEET PIXY (virtual)" no ar, em espera: nenhum app usando (a PIXY fica livre e o blur volta quando um app abrir)`
+      : b.running
       ? `"EMEET PIXY (virtual)" no ar${b.on ? ", com fundo desfocado" : ", sem efeito"}${b.fps ? ` · ${b.fps} fps` : ""}`
       : "Iniciando a câmera virtual…";
 }
@@ -713,6 +820,7 @@ window.pixy.onAppState((s) => {
   showBlur(s.blur);
 });
 window.pixy.getApp().then((s) => {
+  if (s.digitalZoom) digital = s.digitalZoom;
   showMode(s);
   showBlur(s.blur);
   showBlurConfig(s.blurConfig);
